@@ -361,27 +361,28 @@ Future<DropOutcome?> _handleDroppedFiles(
     onConfirmation: (oversizedCount) async {
       if (!context.mounted) return false;
       return await showDialog<bool>(
-        context: context,
-        builder: (ctx) => AlertDialog(
-          title: Text(context.l10n.splitVolumeConfirmTitle(oversizedCount)),
-          content: Text(context.l10n.splitVolumeConfirmBody),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(ctx).pop(false),
-              child: Text(context.l10n.cancel),
+            context: context,
+            builder: (ctx) => AlertDialog(
+              title: Text(context.l10n.splitVolumeConfirmTitle(oversizedCount)),
+              content: Text(context.l10n.splitVolumeConfirmBody),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.of(ctx).pop(false),
+                  child: Text(context.l10n.cancel),
+                ),
+                FilledButton(
+                  onPressed: () => Navigator.of(ctx).pop(true),
+                  child: Text(context.l10n.confirm),
+                ),
+              ],
             ),
-            FilledButton(
-              onPressed: () => Navigator.of(ctx).pop(true),
-              child: Text(context.l10n.confirm),
-            ),
-          ],
-        ),
-      ) ??
+          ) ??
           false;
     },
   );
 
   if (precheck.cancelled) return DropOutcome.userCanceled;
+  failed += precheck.errors.length;
 
   // 处理正常文件
   for (final file in precheck.normalFiles) {

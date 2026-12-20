@@ -2,31 +2,32 @@
 ///
 /// 只做纯计算，不触碰文件系统。
 ///
-/// 规则与 `7z分卷改名.py` 一致：
+/// 规则：
 /// - 支持 5 种格式：7z / zip / rar / tar / wim
 /// - 上传前：xxx.ext.NNN → xxx_partNofTotal.ext
 /// - 下载后：xxx_partNofTotal.ext → xxx.ext.NNN（宽度取 max(3, len(str(total)))）
-/// - base 按小写分组（大小写不敏感），序号必须从 1 开始连续
+/// - base 与 ext 按小写分组（大小写不敏感），序号必须从 1 开始连续
 library;
 
 const _exts = r'7z|zip|rar|tar|wim';
 
 final _patUp = RegExp(
-  r'^(?<b>.+)\.(?<e>' '$_exts' r')\.(?<n>\d{3,})$',
+  r'^(?<b>.+)\.(?<e>'
+  '$_exts'
+  r')\.(?<n>\d{3,})$',
   caseSensitive: false,
 );
 
 final _patDown = RegExp(
-  r'^(?<b>.+)_part(?<n>\d+)of(?<t>\d+)\.(?<e>' '$_exts' r')$',
+  r'^(?<b>.+)_part(?<n>\d+)of(?<t>\d+)\.(?<e>'
+  '$_exts'
+  r')$',
   caseSensitive: false,
 );
 
 /// 一次改名/还原动作。
 class VolumeRenamePlan {
-  const VolumeRenamePlan({
-    required this.original,
-    required this.target,
-  });
+  const VolumeRenamePlan({required this.original, required this.target});
 
   final String original;
   final String target;
@@ -52,10 +53,7 @@ class DownAnalysis extends VolumeAnalysis {
 
 /// 命名分析结果。
 class VolumeNamingResult {
-  const VolumeNamingResult({
-    this.analyses = const [],
-    this.errors = const [],
-  });
+  const VolumeNamingResult({this.analyses = const [], this.errors = const []});
 
   final List<VolumeAnalysis> analyses;
   final List<String> errors;
@@ -87,12 +85,21 @@ class VolumeNamingResult {
   );
 }
 
+typedef _UpItem = ({String base, String ext, int num, String file});
+typedef _DownItem = ({
+  String base,
+  String ext,
+  int num,
+  int total,
+  String file,
+});
+
 /// 分析一组文件名，生成改名/还原计划。
 ///
 /// [fileNames] 是同一目录内所有文件名的列表（不含路径）。
 VolumeNamingResult analyzeVolumeNames(List<String> fileNames) {
-  final up = <({String base, String ext, int num, String file})>[];
-  final down = <({String base, String ext, int num, int total, String file})>[];
+  final up = <_UpItem>[];
+  final down = <_DownItem>[];
 
   for (final name in fileNames) {
     final mu = tryMatchUp(name);
@@ -116,119 +123,97 @@ VolumeNamingResult analyzeVolumeNames(List<String> fileNames) {
     return const VolumeNamingResult();
   }
 
-  final errors = <String>[];
   if (up.isNotEmpty && down.isNotEmpty) {
-    errors.add(
-      '文件夹内同时存在两种格式的分卷文件，无法自动判断，请手动检查',
-    );
-    return VolumeNamingResult(errors: errors);
+    return const VolumeNamingResult(errors: ['文件夹内同时存在两种格式的分卷文件，无法自动判断，请手动检查']);
   }
 
-  if (up.isNotEmpty) {
-    return _analyzeUp(up);
-  }
+  if (up.isNotEmpty) return _analyzeUp(up);
   return _analyzeDown(down);
 }
 
-VolumeNamingResult _analyzeUp(
-  List<({String base, String ext, int num, String file})> items,
-) {
-  return _groupAndProcess(items, (groupItems) {
-    final plans = <VolumeRenamePlan>[];
-    final total = groupItems.length;
-    for (final it in groupItems) {
-      final target = '${it.base}_part${it.num}of$total.${it.ext}';
-      plans.add(VolumeRenamePlan(original: it.file, target: target));
-    }
-    return UpAnalysis(base: groupItems.first.base, plans: plans);
-  });
+String _groupKey(String base, String ext) =>
+    '${base.toLowerCase()}\u0000${ext.toLowerCase()}';
+
+bool _isConsecutiveFromOne(List<int> nums) {
+  for (var i = 0; i < nums.length; i++) {
+    if (nums[i] != i + 1) return false;
+  }
+  return true;
 }
 
-VolumeNamingResult _analyzeDown(
-  List<({String base, String ext, int num, int total, String file})> items,
-) {
-  return _groupAndProcess(items, (groupItems) {
-    final plans = <VolumeRenamePlan>[];
-    final declaredTotal = groupItems.first.total;
-    final actualCount = groupItems.length;
-    final width = declaredTotal.toString().length > 3
-        ? declaredTotal.toString().length
-        : 3;
-    for (final it in groupItems) {
-      final target =
-          '${it.base}.${it.ext}.${it.num.toString().padLeft(width, '0')}';
-      plans.add(VolumeRenamePlan(original: it.file, target: target));
-    }
-    return DownAnalysis(
-      base: groupItems.first.base,
-      plans: plans,
-      total: declaredTotal,
-    );
-  }, actualCountWarning: (base, declared, actual) {
-    return '警告：$base 声明 $declared 卷，实际只有 $actual 卷，可能缺卷';
-  });
-}
-
-VolumeNamingResult _groupAndProcess<T, A extends VolumeAnalysis>(
-  List<T> items,
-  A Function(List<T> groupItems) buildPlan, {
-  String Function(String base, int declared, int actual)? actualCountWarning,
-}) {
+VolumeNamingResult _analyzeUp(List<_UpItem> items) {
   final errors = <String>[];
   final analyses = <VolumeAnalysis>[];
-
-  // 按小写 base 分组，保留一组内的原始顺序
-  final groups = <String, List<T>>{};
+  final groups = <String, List<_UpItem>>{};
   for (final item in items) {
-    // items are all variants of ({String base, ...})
-    final base = (item as dynamic).base as String;
-    groups.putIfAbsent(base.toLowerCase(), () => []).add(item);
+    groups.putIfAbsent(_groupKey(item.base, item.ext), () => []).add(item);
   }
 
   final sortedKeys = groups.keys.toList()..sort();
-
   for (final key in sortedKeys) {
-    var groupItems = groups[key]!;
-
-    // 按 num 排序
-    groupItems.sort((a, b) {
-      final na = (a as dynamic).num as int;
-      final nb = (b as dynamic).num as int;
-      return na.compareTo(nb);
-    });
-
-    final nums = groupItems.map((it) => (it as dynamic).num as int).toList();
-    final total = groupItems.length;
-    final expected = List<int>.generate(total, (i) => i + 1);
-    if (!_listEquals(nums, expected)) {
-      final baseName = (groupItems.first as dynamic).base as String;
-      errors.add('[$baseName] 序号不连续，已跳过');
+    final group = groups[key]!..sort((a, b) => a.num.compareTo(b.num));
+    final base = group.first.base;
+    if (!_isConsecutiveFromOne(group.map((it) => it.num).toList())) {
+      errors.add('[$base] 序号不连续，已跳过');
       continue;
     }
-
-    // 还原模式需要检查卷数声明
-    if (actualCountWarning != null) {
-      final declared = (groupItems.first as dynamic).total as int;
-      if (total != declared) {
-        errors.add(actualCountWarning(
-          (groupItems.first as dynamic).base as String,
-          declared,
-          total,
-        ));
-        // 仍然继续处理
-      }
-    }
-
-    analyses.add(buildPlan(groupItems));
+    final total = group.length;
+    final plans = <VolumeRenamePlan>[
+      for (final it in group)
+        VolumeRenamePlan(
+          original: it.file,
+          target: '${it.base}_part${it.num}of$total.${it.ext.toLowerCase()}',
+        ),
+    ];
+    analyses.add(UpAnalysis(base: base, plans: plans));
   }
-
   return VolumeNamingResult(analyses: analyses, errors: errors);
 }
 
-bool _listEquals(List<int> a, List<int> b) {
-  if (a.length != b.length) return false;
-  for (var i = 0; i < a.length; i++) {
-    if (a[i] != b[i]) return false;
+VolumeNamingResult _analyzeDown(List<_DownItem> items) {
+  final errors = <String>[];
+  final analyses = <VolumeAnalysis>[];
+  final groups = <String, List<_DownItem>>{};
+  for (final item in items) {
+    groups.putIfAbsent(_groupKey(item.base, item.ext), () => []).add(item);
   }
-  return true;
+
+  final sortedKeys = groups.keys.toList()..sort();
+  for (final key in sortedKeys) {
+    final group = groups[key]!..sort((a, b) => a.num.compareTo(b.num));
+    final base = group.first.base;
+    final declared = group.first.total;
+    final actual = group.length;
+
+    if (group.any((it) => it.total != declared)) {
+      errors.add('[$base] 各分卷声明的总卷数不一致，已跳过');
+      continue;
+    }
+    final contiguous = _isConsecutiveFromOne(
+      group.map((it) => it.num).toList(),
+    );
+    if (!contiguous) {
+      errors.add('[$base] 序号不连续，已跳过');
+    }
+    if (actual != declared) {
+      errors.add('警告：$base 声明 $declared 卷，实际只有 $actual 卷，可能缺卷');
+    }
+    if (!contiguous) {
+      continue;
+    }
+
+    final width = declared.toString().length > 3
+        ? declared.toString().length
+        : 3;
+    final ext = group.first.ext.toLowerCase();
+    final plans = <VolumeRenamePlan>[
+      for (final it in group)
+        VolumeRenamePlan(
+          original: it.file,
+          target: '${it.base}.$ext.${it.num.toString().padLeft(width, '0')}',
+        ),
+    ];
+    analyses.add(DownAnalysis(base: base, plans: plans, total: declared));
+  }
+  return VolumeNamingResult(analyses: analyses, errors: errors);
 }

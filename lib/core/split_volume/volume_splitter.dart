@@ -1,292 +1,304 @@
 import 'dart:async';
-import 'dart:convert';
 import 'dart:io';
 
-import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 
 import '../app_log.dart';
 
-/// 分卷压缩服务：内嵌 7za.exe 对单文件执行分卷（仅存储，不压缩）。
+/// 分卷压缩失败或被取消时抛出的异常。
+class VolumeSplitException implements Exception {
+  const VolumeSplitException(this.message);
+
+  final String message;
+
+  @override
+  String toString() => message;
+}
+
+/// 分卷压缩服务：调用 7-Zip 命令行版对单文件执行分卷（仅存储，不压缩）。
 ///
-/// 使用方式（典型流程）：
-/// - 调用 [initialize] 确保 7za 可用
-/// - 调用 [split] 开始分卷；可通过 [FlatSplitProgress] 与 [SplitCanceller] 控制
-/// - 成功后主调方执行改名与上传；上传全部完成后调用 [cleanupVolumes]
+/// 仅支持 Windows 发布版。7za.exe 作为 Flutter 资源随应用打包。
 class VolumeSplitter {
   VolumeSplitter._();
 
   static String? _cached7zPath;
 
-  /// 确认 7za.exe 可用并缓存路径。
+  /// 确认 7za 可用并缓存路径；找不到返回 null。
   ///
-  /// 按以下顺序查找：
-  /// 1. 捆绑的 `7za.exe`（Windows 发布版 `windows/runner/resources/7za.exe`）
-  /// 2. PATH 中的 `7za.exe` 或 `7z.exe`
-  /// 3. 常见安装路径
-  ///
-  /// 返回 null 表示找不到。
-  static Future<String?> initialize() async {
-    if (_cached7zPath != null) return _cached7zPath;
+  /// [executableOverride] 仅供本地自动化测试指定已校验的 7za.exe。
+  static Future<String?> initialize({String? executableOverride}) async {
+    if (_cached7zPath != null && await File(_cached7zPath!).exists()) {
+      return _cached7zPath;
+    }
+    _cached7zPath = null;
 
-    // 1. 尝试捆绑的 7za.exe
+    if (executableOverride != null && executableOverride.isNotEmpty) {
+      final override = File(executableOverride);
+      if (await override.exists()) {
+        _cached7zPath = override.absolute.path;
+        return _cached7zPath;
+      }
+    }
+
+    // 1. Flutter 资源：data/flutter_assets/<pubspec 中声明的资源路径>。
     try {
       final exeDir = p.dirname(Platform.resolvedExecutable);
-      final bundled = p.join(exeDir, 'data', 'flutter_assets', '7za.exe');
-      if (await File(bundled).exists()) {
-        _cached7zPath = bundled;
-        AppLog.instance.log('splitter', '使用捆绑的 7za.exe: $bundled');
-        return bundled;
-      }
-    } catch (_) {}
-
-    // 1b. 开发模式下的 resources 目录
-    try {
-      final devPath = p.join(
-        p.dirname(Platform.resolvedExecutable),
-        '..',
-        '..',
+      final bundled = p.join(
+        exeDir,
+        'data',
+        'flutter_assets',
         'windows',
         'runner',
         'resources',
         '7za.exe',
       );
-      final dev = File(devPath);
-      if (await dev.exists()) {
-        _cached7zPath = dev.absolute.path;
-        AppLog.instance.log('splitter', '使用开发目录的 7za.exe: $_cached7zPath');
+      if (await File(bundled).exists()) {
+        _cached7zPath = bundled;
+        AppLog.instance.log('splitter', '使用随应用打包的 7za.exe');
         return _cached7zPath;
       }
     } catch (_) {}
 
-    // 2. 系统 7-Zip
+    // 2. PATH 中的 7za.exe / 7z.exe（兼容本地开发机）。
     for (final exeName in ['7za.exe', '7z.exe']) {
       try {
         final result = await Process.run('where', [exeName]);
         if (result.exitCode == 0) {
-          final found = (result.stdout as String).trim().split('\n').first.trim();
+          final output = '${result.stdout}';
+          final found = output
+              .split(RegExp(r'\r?\n'))
+              .map((line) => line.trim())
+              .firstWhere((line) => line.isNotEmpty, orElse: () => '');
           if (found.isNotEmpty && await File(found).exists()) {
             _cached7zPath = found;
-            AppLog.instance.log('splitter', '使用系统的 $exeName: $found');
-            return found;
+            AppLog.instance.log('splitter', '使用系统的 $exeName');
+            return _cached7zPath;
           }
         }
       } catch (_) {}
     }
 
-    // 3. 常见安装路径
+    // 3. 常见安装路径。
     for (final candidate in [
+      r'C:\Program Files\7-Zip\7za.exe',
       r'C:\Program Files\7-Zip\7z.exe',
       r'C:\Program Files (x86)\7-Zip\7z.exe',
     ]) {
       if (await File(candidate).exists()) {
         _cached7zPath = candidate;
-        AppLog.instance.log('splitter', '使用安装的 7z.exe: $candidate');
-        return candidate;
+        AppLog.instance.log('splitter', '使用系统安装的 7-Zip');
+        return _cached7zPath;
       }
     }
 
-    AppLog.instance.log('splitter', '未找到 7-Zip');
+    AppLog.instance.log('splitter', '未找到可用的 7za.exe');
     return null;
   }
 
-  /// 7za 是否已初始化可用。
+  /// 7za 是否已初始化并可用。
   static bool get isAvailable => _cached7zPath != null;
 
   /// 分卷压缩一个文件。
   ///
-  /// [sourcePath] 为原文件的绝对路径；[outputDir] 为临时分卷的输出目录（应用缓存目录）。
-  /// 每卷不超过 [volumeSizeBytes] 字节。
-  ///
-  /// 返回所有分卷文件的完整路径列表（按卷顺序），失败时用 exception 报告。
-  ///
-  /// [canceller] 可选：外部取消令牌。
+  /// [outputDir] 应由调用方为本次任务分配独立目录；返回的 `.7z.NNN` 路径已按
+  /// 卷号排序。失败时抛出 [VolumeSplitException]，并清理本次产生的半成品。
   static Future<List<String>> split({
     required String sourcePath,
     required String outputDir,
-    int volumeSizeBytes = 95 * 1024 * 1024, // 95 MB
+    int volumeSizeBytes = 95 * 1024 * 1024,
     SplitCanceller? canceller,
   }) async {
-    final binary = _cached7zPath;
+    final binary = _cached7zPath ?? await initialize();
     if (binary == null) {
-      throw Exception('7-Zip 未初始化，请先调用 VolumeSplitter.initialize()');
+      throw const VolumeSplitException('未找到可用的 7-Zip，无法分卷');
     }
-
+    if (volumeSizeBytes <= 0) {
+      throw const VolumeSplitException('分卷大小必须大于 0');
+    }
     final sourceFile = File(sourcePath);
     if (!await sourceFile.exists()) {
-      throw Exception('源文件不存在: $sourcePath');
+      throw VolumeSplitException('源文件不存在：$sourcePath');
+    }
+    if (canceller?.isCancelled ?? false) {
+      throw const VolumeSplitException('已取消分卷');
     }
 
-    // 确保输出目录存在
-    await Directory(outputDir).create(recursive: true);
-
-    final sourceName = p.basenameWithoutExtension(sourcePath);
-    final outBase = p.join(outputDir, sourceName);
-
-    // 7z a -t7z -mx0 -v{size}b <outBase>.7z <sourcePath>
-    final args = [
+    final dir = Directory(outputDir);
+    await dir.create(recursive: true);
+    final stem = p.basenameWithoutExtension(sourcePath);
+    final archiveBase = p.join(dir.path, '$stem.7z');
+    final args = <String>[
       'a',
       '-t7z',
-      '-mx0', // 仅存储，不压缩
+      '-mx0', // 仅存储，不压缩。
+      '-bd',
+      '-y',
       '-v${volumeSizeBytes}b',
-      '$outBase.7z',
+      archiveBase,
       sourcePath,
     ];
 
-    AppLog.instance.log('splitter', '7z ${args.join(' ')}');
-
+    AppLog.instance.log('splitter', '开始分卷：$stem');
+    int exitCode;
+    String output;
     try {
       final process = await Process.start(
         binary,
         args,
-        workingDirectory: outputDir,
+        workingDirectory: dir.path,
         mode: ProcessStartMode.normal,
       );
-
-      // 读取 stderr（7-Zip 把进度输出到 stderr）
-      final stderrCompleter = Completer<void>();
-      final stderrLines = <String>[];
-      process.stderr
-          .transform(const SystemEncoding().decoder)
-          .transform(const LineSplitter())
-          .listen(
-        (line) {
-          stderrLines.add(line);
-          if (canceller?.isCancelled == true) {
-            process.kill();
-          }
-        },
-        onDone: () => stderrCompleter.complete(),
-        onError: (e) => stderrCompleter.completeError(e),
-        cancelOnError: false,
-      );
-
-      // 同时消费 stdout
-      process.stdout
-          .transform(const SystemEncoding().decoder)
-          .transform(const LineSplitter())
-          .drain();
-
-      final exitCode = await process.exitCode;
-      await stderrCompleter.future;
-
-      if (exitCode != 0) {
-        final errorText = stderrLines.join('\n');
-        throw Exception('7-Zip 分卷失败 (exit $exitCode): $errorText');
+      final stdoutFuture = process.stdout
+          .transform(systemEncoding.decoder)
+          .join();
+      final stderrFuture = process.stderr
+          .transform(systemEncoding.decoder)
+          .join();
+      Timer? watcher;
+      if (canceller != null) {
+        watcher = Timer.periodic(const Duration(milliseconds: 150), (_) {
+          if (canceller.isCancelled) process.kill();
+        });
       }
-
-      // 收集产出的分卷文件
-      final dir = Directory(outputDir);
-      final volumes = <FileSystemEntity>[];
-      await for (final entity in dir.list()) {
-        if (entity is File && p.basename(entity.path).startsWith(sourceName)) {
-          volumes.add(entity);
-        }
+      try {
+        exitCode = await process.exitCode;
+        final stdoutText = await stdoutFuture;
+        final stderrText = await stderrFuture;
+        output = '$stdoutText\n$stderrText';
+      } finally {
+        watcher?.cancel();
       }
-
-      // 按名称排序
-      volumes.sort((a, b) {
-        final nameA = p.basename(a.path);
-        final nameB = p.basename(b.path);
-        return nameA.compareTo(nameB);
-      });
-
-      final paths = volumes.map((v) => v.path).toList();
-      AppLog.instance.log('splitter', '分卷完成，共 ${paths.length} 卷');
-      return paths;
     } catch (e) {
-      if (e is Exception) rethrow;
-      throw Exception('7-Zip 执行异常: $e');
+      await _deleteArchiveOutputs(dir, stem);
+      throw VolumeSplitException('无法启动 7-Zip：$e');
     }
+
+    if (exitCode != 0) {
+      await _deleteArchiveOutputs(dir, stem);
+      if (canceller?.isCancelled ?? false) {
+        throw const VolumeSplitException('已取消分卷');
+      }
+      final tail = output
+          .trim()
+          .split(RegExp(r'\r?\n'))
+          .reversed
+          .take(8)
+          .toList();
+      throw VolumeSplitException(
+        '7-Zip 分卷失败（退出码 $exitCode）：${tail.reversed.join(' / ')}',
+      );
+    }
+
+    final pattern = RegExp('^${RegExp.escape(stem)}\\.7z\\.(\\d+)\$');
+    final volumes = <({int num, String path})>[];
+    await for (final entity in dir.list(followLinks: false)) {
+      if (entity is! File) continue;
+      final name = p.basename(entity.path);
+      final match = pattern.firstMatch(name);
+      if (match != null) {
+        volumes.add((num: int.parse(match.group(1)!), path: entity.path));
+      }
+    }
+    volumes.sort((a, b) => a.num.compareTo(b.num));
+    if (volumes.isEmpty) {
+      await _deleteArchiveOutputs(dir, stem);
+      throw const VolumeSplitException('7-Zip 未产出任何分卷');
+    }
+    final paths = volumes.map((v) => v.path).toList(growable: false);
+    AppLog.instance.log('splitter', '分卷完成，共 ${paths.length} 卷');
+    return paths;
   }
 
-  /// 解压分卷压缩包（下载侧使用）。
-  ///
-  /// [archivePath] 为 .7z.001 第一分卷路径；[outputDir] 为解压目标目录。
+  static Future<void> _deleteArchiveOutputs(Directory dir, String stem) async {
+    try {
+      final prefix = '$stem.7z';
+      await for (final entity in dir.list(followLinks: false)) {
+        if (entity is File && p.basename(entity.path).startsWith(prefix)) {
+          try {
+            await entity.delete();
+          } catch (_) {}
+        }
+      }
+    } catch (_) {}
+  }
+
+  /// 从第一卷起解压完整分卷组到全新目录，返回解压出的文件路径。
   static Future<String?> extractFirstVolume({
     required String archivePath,
     required String outputDir,
     SplitCanceller? canceller,
   }) async {
-    final binary = _cached7zPath;
+    final binary = _cached7zPath ?? await initialize();
     if (binary == null) {
-      throw Exception('7-Zip 未初始化');
+      throw const VolumeSplitException('未找到可用的 7-Zip，无法解压');
     }
-
-    await Directory(outputDir).create(recursive: true);
-
-    final args = [
+    final dir = Directory(outputDir);
+    await dir.create(recursive: true);
+    final process = await Process.start(binary, [
       'x',
       archivePath,
-      '-o$outputDir',
-      '-y', // 自动覆盖
-    ];
-
-    AppLog.instance.log('splitter', '解压: 7z ${args.join(' ')}');
-
-    final process = await Process.start(
-      binary,
-      args,
-      mode: ProcessStartMode.normal,
-    );
-
-    // 消费输出防止阻塞
-    process.stdout
-        .transform(const SystemEncoding().decoder)
-        .transform(const LineSplitter())
-        .drain();
-    final stderrText = await process.stderr
-        .transform(const SystemEncoding().decoder)
+      '-o${dir.path}',
+      '-y',
+      '-bd',
+    ], mode: ProcessStartMode.normal);
+    final stdoutFuture = process.stdout
+        .transform(systemEncoding.decoder)
         .join();
-
-    final exitCode = await process.exitCode;
-    if (exitCode != 0) {
-      throw Exception('7-Zip 解压失败 (exit $exitCode): $stderrText');
+    final stderrFuture = process.stderr
+        .transform(systemEncoding.decoder)
+        .join();
+    Timer? watcher;
+    if (canceller != null) {
+      watcher = Timer.periodic(const Duration(milliseconds: 150), (_) {
+        if (canceller.isCancelled) process.kill();
+      });
     }
-
-    // 找解压出的文件（排除分卷本身）
-    final dir = Directory(outputDir);
-    File? extractedFile;
-    await for (final entity in dir.list()) {
-      if (entity is File &&
-          !p.basename(entity.path).contains('.7z.')) {
-        extractedFile = entity;
-        break;
+    try {
+      final exitCode = await process.exitCode;
+      final stdoutText = await stdoutFuture;
+      final stderrText = await stderrFuture;
+      if (exitCode != 0) {
+        if (canceller?.isCancelled ?? false) {
+          throw const VolumeSplitException('已取消解压');
+        }
+        final tail = '$stdoutText\n$stderrText'
+            .trim()
+            .split(RegExp(r'\r?\n'))
+            .reversed
+            .take(8)
+            .toList();
+        throw VolumeSplitException(
+          '7-Zip 解压失败（退出码 $exitCode）：${tail.reversed.join(' / ')}',
+        );
       }
+    } finally {
+      watcher?.cancel();
     }
 
-    AppLog.instance.log('splitter',
-      '解压完成: ${extractedFile?.path ?? "未见产出"}');
-    return extractedFile?.path;
+    final extracted = <String>[];
+    await for (final entity in dir.list(recursive: true, followLinks: false)) {
+      if (entity is File) extracted.add(entity.path);
+    }
+    extracted.sort();
+    return extracted.isEmpty ? null : extracted.first;
   }
 
-  /// 删除临时分卷文件。
+  /// 删除调用方指定的分卷文件。
   static Future<void> cleanupVolumes(List<String> volumePaths) async {
     for (final path in volumePaths) {
       try {
         final file = File(path);
-        if (await file.exists()) {
-          await file.delete();
-        }
+        if (await file.exists()) await file.delete();
       } catch (e) {
-        AppLog.instance.log('splitter', '清理分卷失败: $path $e');
+        AppLog.instance.log('splitter', '清理分卷失败：$path $e');
       }
     }
   }
 
   /// 重置 7za 路径缓存（测试用）。
-  @visibleForTesting
   static void reset() {
     _cached7zPath = null;
   }
-}
-
-/// 分卷压缩进度。
-///
-/// 当前版本 7za 没有提供精确的字节进度，这个结构用于表示状态变化。
-class FlatSplitProgress {
-  const FlatSplitProgress(this.event);
-  final String event;
 }
 
 /// 取消令牌。
@@ -295,7 +307,3 @@ class SplitCanceller {
   bool get isCancelled => _cancelled;
   void cancel() => _cancelled = true;
 }
-
-/// 临时测试用。正式使用时不手动引入。
-@visibleForTesting
-void visibleForTestingImportVolumeSplitter() {}

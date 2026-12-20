@@ -16,7 +16,9 @@ import '../saf_storage.dart';
 import '../saved_file.dart';
 import '../shared_downloads_gateway.dart';
 import '../split_volume/download_restorer.dart';
+import '../split_volume/upload_precheck.dart';
 import '../split_volume/volume_naming.dart';
+import '../split_volume/volume_splitter.dart';
 import '../upload_policy.dart';
 import 'resumable_downloader.dart';
 import 'transfer_dependencies.dart';
@@ -166,6 +168,9 @@ class TransferManager extends ChangeNotifier {
   final Map<String, Future<void>> _activeStarts = {};
   int _seq = 0;
   bool _resettingForDataReset = false;
+  final Set<String> _expandingSplitGroups = <String>{};
+  final Map<String, SplitPartTicket> _splitTickets =
+      <String, SplitPartTicket>{};
 
   /// 测试注入：重启后重试时用来重新解析直链；默认走账号端口的公开客户端。
   @visibleForTesting
@@ -419,6 +424,7 @@ class TransferManager extends ChangeNotifier {
     int size = 0,
     LanzouClient? via,
     String? refId,
+    String folderId = '',
   }) {
     final task = TransferTask(
       id: 'd${DateTime.now().millisecondsSinceEpoch}_${_seq++}',
@@ -432,12 +438,76 @@ class TransferManager extends ChangeNotifier {
       pwd: pwd,
       via: via,
       refId: refId,
+      folderId: folderId,
     )..total = size;
     tasks.add(task);
     _bumpMarks();
     _persist(task);
     notifyListeners();
     _pump();
+    if (tryMatchDown(task.name) != null && folderId.isNotEmpty) {
+      unawaited(_expandSplitDownloadGroup(task));
+    }
+  }
+
+  /// 对当前账号网盘目录里的 `_partNofM` 系列，自动把同组其余分卷加入下载。
+  Future<void> _expandSplitDownloadGroup(TransferTask origin) async {
+    final md = tryMatchDown(origin.name);
+    if (md == null || origin.folderId.isEmpty) return;
+    final uid = origin.accountUid;
+    if (uid.isEmpty || !_dependencies.accounts.hasAccount(uid)) return;
+    final key =
+        '$uid\u0000${origin.folderId}\u0000${md.base.toLowerCase()}'
+        '\u0000${md.ext.toLowerCase()}\u0000${md.total}';
+    if (!_expandingSplitGroups.add(key)) return;
+    try {
+      final client = _dependencies.accounts.clientFor(uid);
+      final files = <LzFile>[];
+      for (var page = 1; page <= 100; page++) {
+        final result = await client.listFilesPage(origin.folderId, page);
+        files.addAll(result.files);
+        if (!result.hasMore) break;
+      }
+      final members = <({LzFile file, int num})>[];
+      for (final file in files) {
+        final m = tryMatchDown(file.name);
+        if (m != null &&
+            m.total == md.total &&
+            m.base.toLowerCase() == md.base.toLowerCase() &&
+            m.ext.toLowerCase() == md.ext.toLowerCase()) {
+          members.add((file: file, num: m.num));
+        }
+      }
+      members.sort((a, b) => a.num.compareTo(b.num));
+      for (final member in members) {
+        final ref = '$uid:${member.file.id}';
+        final exists = tasks.any(
+          (t) =>
+              t.kind == TransferKind.download &&
+              t.refId == ref &&
+              t.status != TransferStatus.canceled &&
+              t.status != TransferStatus.skipped,
+        );
+        if (exists) continue;
+        final info = await client.shareInfoOfFile(
+          member.file.id,
+          withDetails: false,
+        );
+        addDownload(
+          url: '',
+          name: info.name.isEmpty ? member.file.name : info.name,
+          accountUid: uid,
+          referer: info.url,
+          pwd: info.pwd,
+          refId: ref,
+          folderId: origin.folderId,
+        );
+      }
+    } catch (_) {
+      // 目录刷新失败时已入队的分卷仍会下载到缓存，不会丢失用户数据。
+    } finally {
+      _expandingSplitGroups.remove(key);
+    }
   }
 
   /// 取消下载或上传等同于删除任务记录；取消后不再保留“已下载”状态。
@@ -1135,15 +1205,25 @@ class TransferManager extends ChangeNotifier {
           _syncTaskNotification(task);
         }
         await _runDownload(task);
+        if (task.kind == TransferKind.download) {
+          final ticket = _splitTickets.remove(task.id);
+          if (ticket != null) {
+            final restored = await DownloadRestorer.onPartDownloaded(ticket);
+            if (restored != null) {
+              if (!restored.success) {
+                throw VolumeSplitException(
+                  '分卷还原失败：${restored.error ?? '未知错误'}',
+                );
+              }
+              task.savedPath = restored.finalPath;
+            }
+          }
+        }
       }
       if (!task.interruptedByAccountSwitch &&
           task.status != TransferStatus.canceled &&
           task.status != TransferStatus.paused) {
         task.status = TransferStatus.done;
-        // 下载侧：分卷文件的到齐还原
-        if (task.kind == TransferKind.download) {
-          await DownloadRestorer.onPartDownloaded(fileName: task.name);
-        }
       }
     } on DioException catch (e) {
       if (task.interruptedByAccountSwitch) {
@@ -1216,6 +1296,7 @@ class TransferManager extends ChangeNotifier {
       task.status = TransferStatus.failed;
       if (!task.interruptedByAccountSwitch) task.error = '$e';
     } finally {
+      if (task.kind == TransferKind.download) _splitTickets.remove(task.id);
       if (task.kind == TransferKind.upload &&
           (task.status == TransferStatus.done ||
               task.status == TransferStatus.canceled ||
@@ -1335,12 +1416,44 @@ class TransferManager extends ChangeNotifier {
   /// 都不会在这里被删除。
   Future<void> _deleteTemporaryUploadSource(TransferTask task) async {
     if (task.kind != TransferKind.upload || task.localFilePath.isEmpty) return;
+    // 分卷上传的缓存按“原始文件”的独立目录管理：等该组所有卷都成功后再
+    // 删除目录；有失败时保留全部缓存，供用户从传输列表重试。
+    if (task.status == TransferStatus.done &&
+        await UploadPrecheck.isOwnedUploadVolume(task.localFilePath)) {
+      final jobDir = File(task.localFilePath).parent.path;
+      final siblings = tasks.where(
+        (t) =>
+            t.kind == TransferKind.upload &&
+            !t.removed &&
+            t.localFilePath.isNotEmpty &&
+            File(t.localFilePath).parent.path == jobDir,
+      );
+      if (siblings.isNotEmpty &&
+          siblings.every((t) => t.status == TransferStatus.done)) {
+        try {
+          await Directory(jobDir).delete(recursive: true);
+        } catch (_) {}
+      }
+      return;
+    }
     await AppCache.deleteTemporaryFile(task.localFilePath);
   }
 
   Future<void> _runDownload(TransferTask task) async {
     task.exporting = false;
     final previouslyKnownTotal = task.total;
+    SplitPartTicket? splitTicket;
+    if (Platform.isWindows && tryMatchDown(task.name) != null) {
+      final preferred = await _dependencies.download.uniqueSavePath(task.name);
+      splitTicket = await DownloadRestorer.reservePart(
+        taskId: task.id,
+        fileName: task.name,
+        targetDir: File(preferred).parent.path,
+        accountUid: task.accountUid,
+        folderId: task.folderId,
+      );
+      if (splitTicket != null) _splitTickets[task.id] = splitTicket;
+    }
     // SAF 目录和公共 Downloads 都先下到应用专属中转目录，完成后由原生
     // 流式写入目标；固定路径 / 应用专属目录仍可直接写。
     final target = await _dependencies.download.targetMode();
@@ -1348,8 +1461,11 @@ class TransferManager extends ChangeNotifier {
         ? _dependencies.download.safTreeUri
         : null;
     final staged =
-        treeUri != null || target == DownloadTargetMode.sharedDownloads;
-    final path = staged
+        splitTicket == null &&
+        (treeUri != null || target == DownloadTargetMode.sharedDownloads);
+    final path = splitTicket != null
+        ? '${splitTicket.cachePath}.part'
+        : staged
         ? await _dependencies.download.partialFilePath(
             task.id,
             task.name,
@@ -1398,6 +1514,15 @@ class TransferManager extends ChangeNotifier {
       }
       if (result.total > 0) task.total = result.total;
       if (task.total <= 0) task.total = task.received;
+      if (splitTicket != null) {
+        final cacheFile = File(splitTicket.cachePath);
+        if (await cacheFile.exists()) await cacheFile.delete();
+        await file.rename(cacheFile.path);
+        task.savedPath = null;
+        task.partialPath = null;
+        completed = true;
+        return;
+      }
       if (!staged) {
         final finalPath = await _dependencies.download.uniqueSavePath(
           task.name,

@@ -32,7 +32,6 @@ import '../core/rename_rule.dart';
 import '../core/search_options.dart';
 import '../core/search_settings_state.dart';
 import '../core/split_volume/upload_precheck.dart';
-import '../core/split_volume/volume_naming.dart';
 import '../core/transfer/transfer_manager.dart';
 import '../core/transfer/transfer_manager_provider.dart';
 import '../core/upload_policy.dart';
@@ -2169,11 +2168,9 @@ class _DrivePageState extends ConsumerState<DrivePage>
           } catch (_) {
             continue;
           }
-          candidates.add(UploadCandidate(
-            name: file.name,
-            path: path,
-            size: size,
-          ));
+          candidates.add(
+            UploadCandidate(name: file.name, path: path, size: size),
+          );
         }
 
         // 上传前检测：分离正常文件与超限文件
@@ -2183,34 +2180,34 @@ class _DrivePageState extends ConsumerState<DrivePage>
           onConfirmation: (oversizedCount) async {
             if (!mounted) return false;
             return await showDialog<bool>(
-              context: context,
-              builder: (ctx) => AlertDialog(
-                title: Text(
-                  // ignore: use_build_context_synchronously
-                  context.l10n.splitVolumeConfirmTitle(oversizedCount),
-                ),
-                content: Text(
-                  // ignore: use_build_context_synchronously
-                  context.l10n.splitVolumeConfirmBody,
-                ),
-                actions: [
-                  TextButton(
-                    onPressed: () => Navigator.of(ctx).pop(false),
-                    child: Text(
+                  context: context,
+                  builder: (ctx) => AlertDialog(
+                    title: Text(
                       // ignore: use_build_context_synchronously
-                      context.l10n.cancel,
+                      context.l10n.splitVolumeConfirmTitle(oversizedCount),
                     ),
-                  ),
-                  FilledButton(
-                    onPressed: () => Navigator.of(ctx).pop(true),
-                    child: Text(
+                    content: Text(
                       // ignore: use_build_context_synchronously
-                      context.l10n.confirm,
+                      context.l10n.splitVolumeConfirmBody,
                     ),
+                    actions: [
+                      TextButton(
+                        onPressed: () => Navigator.of(ctx).pop(false),
+                        child: Text(
+                          // ignore: use_build_context_synchronously
+                          context.l10n.cancel,
+                        ),
+                      ),
+                      FilledButton(
+                        onPressed: () => Navigator.of(ctx).pop(true),
+                        child: Text(
+                          // ignore: use_build_context_synchronously
+                          context.l10n.confirm,
+                        ),
+                      ),
+                    ],
                   ),
-                ],
-              ),
-            ) ??
+                ) ??
                 false;
           },
         );
@@ -2226,8 +2223,9 @@ class _DrivePageState extends ConsumerState<DrivePage>
           final result = transfers.addUpload(
             name: file.name,
             folderId: _folderId,
-            folderName:
-                _folderId == '-1' || _path.isEmpty ? '' : _path.last.name,
+            folderName: _folderId == '-1' || _path.isEmpty
+                ? ''
+                : _path.last.name,
             path: file.path,
             size: file.size,
           );
@@ -2244,8 +2242,9 @@ class _DrivePageState extends ConsumerState<DrivePage>
             final result = transfers.addUpload(
               name: vol.uploadName,
               folderId: _folderId,
-              folderName:
-                  _folderId == '-1' || _path.isEmpty ? '' : _path.last.name,
+              folderName: _folderId == '-1' || _path.isEmpty
+                  ? ''
+                  : _path.last.name,
               path: vol.cachePath,
             );
             if (result.accepted) {
@@ -2256,12 +2255,21 @@ class _DrivePageState extends ConsumerState<DrivePage>
           }
         }
 
-        return (added: added, skipped: skipped, splitAdded: splitAdded);
+        return (
+          added: added,
+          skipped: skipped,
+          splitAdded: splitAdded,
+          errors: precheck.errors,
+        );
       },
     );
     if (counts == null || !mounted) return;
-    final (:added, :skipped, :splitAdded) = counts;
+    final (:added, :skipped, :splitAdded, :errors) = counts;
     final totalAdded = added + splitAdded;
+    if (errors.isNotEmpty) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(errors.join('\n'))));
+    }
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(
@@ -2553,9 +2561,11 @@ class _DrivePageState extends ConsumerState<DrivePage>
             transfers.addDownload(
               url: '',
               name: info.name.isEmpty ? name : info.name,
+              accountUid: activeUid,
               referer: info.url,
               pwd: info.pwd,
               refId: ref,
+              folderId: _folderId,
             );
             added += 1;
           } on DioException catch (error) {
@@ -3432,9 +3442,11 @@ class _DrivePageState extends ConsumerState<DrivePage>
       transfers.addDownload(
         url: '',
         name: info.name.isEmpty ? file.name : info.name,
+        accountUid: activeUid,
         referer: info.url,
         pwd: info.pwd,
         refId: ref,
+        folderId: _folderId,
       );
       if (!mounted) return;
       showAppToast(context, context.l10n.downloadStarted);
@@ -3943,10 +3955,12 @@ class _DrivePageState extends ConsumerState<DrivePage>
       transfers.addDownload(
         url: direct.url,
         name: direct.name.isEmpty ? file.name : direct.name,
+        accountUid: accountUid,
         referer: info.url,
         pwd: info.pwd,
         via: publicClient,
         refId: '$accountUid:${file.id}',
+        folderId: _folderId,
       );
       if (!mounted) return true;
       // 属性弹窗不再关闭：反馈要走盖在弹窗之上的轻提示

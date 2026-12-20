@@ -8,6 +8,9 @@ import '../upload_policy.dart';
 import 'volume_naming.dart';
 import 'volume_splitter.dart';
 
+/// 分卷目标大小：95 MiB，为网盘单文件限制留出余量。
+const int kSplitVolumeBytes = 95 * 1024 * 1024;
+
 /// 待处理的文件候选。
 class UploadCandidate {
   const UploadCandidate({
@@ -20,17 +23,10 @@ class UploadCandidate {
   final String path;
   final int size;
 
-  /// 是否超过指定限制。
   bool isOverLimit(int maxBytes) => size > maxBytes;
 }
 
 /// 上传前检测的结果。
-///
-/// [normalFiles] 可直接走现有上传流程。
-/// [splitGroups] 每项是一组分卷文件（已改名、已放到缓存目录），
-///  调用方需要把它们逐卷加入上传队列。
-/// [oversizedCount] 触发分卷的原文件数量。
-/// [cancelled] 用户取消了分卷确认。
 class UploadPrecheckResult {
   const UploadPrecheckResult({
     this.normalFiles = const [],
@@ -38,54 +34,70 @@ class UploadPrecheckResult {
     this.volumeCachePaths = const [],
     this.oversizedCount = 0,
     this.cancelled = false,
+    this.errors = const [],
   });
 
   final List<UploadCandidate> normalFiles;
 
-  /// 每一组是一套分卷，每卷是一个 (本地缓存路径, 网盘文件名)
+  /// 每组是一套已改名的分卷：(本地缓存路径, 网盘文件名)。
   final List<List<({String cachePath, String uploadName})>> splitGroups;
 
-  /// 所有分卷缓存文件路径（用于后续清理）。
+  /// 所有已产出的分卷路径，供统计或诊断。
   final List<String> volumeCachePaths;
 
   final int oversizedCount;
   final bool cancelled;
 
+  /// 分卷失败或不支持时的用户可读错误。
+  final List<String> errors;
+
   bool get hasOversized => oversizedCount > 0;
+  bool get hasErrors => errors.isNotEmpty;
 }
 
 /// 上传前检测服务：拦截超大文件，执行分卷→改名，返回可直接入队的文件列表。
 class UploadPrecheck {
   UploadPrecheck._();
 
-  /// 确保 7za 已初始化。
-  static Future<bool> ensureSplitterAvailable() =>
-      VolumeSplitter.initialize().then((p) => p != null);
+  static int _jobSequence = 0;
 
-  /// 获取分卷缓存目录。
-  static Future<Directory> _volumeCacheDir() async {
+  static Future<bool> ensureSplitterAvailable() async =>
+      await VolumeSplitter.initialize() != null;
+
+  static Future<Directory> _uploadsRoot() async {
     final tmp = await getTemporaryDirectory();
-    final dir = Directory(p.join(tmp.path, 'lancloud_volumes'));
-    if (!await dir.exists()) {
-      await dir.create(recursive: true);
-    }
+    final dir = Directory(p.join(tmp.path, 'lancloud_volumes', 'uploads'));
+    if (!await dir.exists()) await dir.create(recursive: true);
     return dir;
   }
 
-  /// 分析文件列表，分离正常文件与超限文件，对超限文件做分卷处理。
+  /// 路径是否是本应用为分卷上传创建的缓存文件（只有这些路径允许自动清理）。
+  static Future<bool> isOwnedUploadVolume(String path) async {
+    if (path.isEmpty) return false;
+    try {
+      final tmp = await getTemporaryDirectory();
+      final root = p.normalize(p.join(tmp.path, 'lancloud_volumes', 'uploads'));
+      final target = p.normalize(p.absolute(path));
+      return p.isWithin(root, target);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// 分析文件列表，分离正常文件与超限文件，并对超限文件分卷、改名。
   ///
-  /// 调用前应已获取 [policy]（调用方从 transferManager / accountState 取）。
-  ///
-  /// [onConfirmation] 是可选的确认回调：返回 true 表示用户同意分卷。
-  /// 如果未提供或返回 false，超限文件静默跳过。
+  /// [onConfirmation] 返回 true 才继续；用户取消时 [UploadPrecheckResult.cancelled]
+  /// 为 true，此时正常文件也暂不入队。
   static Future<UploadPrecheckResult> process({
     required List<UploadCandidate> files,
     required LanzouUploadPolicy policy,
     Future<bool> Function(int oversizedCount)? onConfirmation,
+    int? volumeSizeOverride,
+    String? cacheRootOverride,
+    String? splitterExecutableOverride,
   }) async {
     final normal = <UploadCandidate>[];
     final oversized = <UploadCandidate>[];
-
     for (final file in files) {
       if (file.isOverLimit(policy.maxFileBytes)) {
         oversized.add(file);
@@ -93,12 +105,8 @@ class UploadPrecheck {
         normal.add(file);
       }
     }
+    if (oversized.isEmpty) return UploadPrecheckResult(normalFiles: normal);
 
-    if (oversized.isEmpty) {
-      return UploadPrecheckResult(normalFiles: normal);
-    }
-
-    // 确认
     if (onConfirmation != null) {
       final ok = await onConfirmation(oversized.length);
       if (!ok) {
@@ -110,79 +118,68 @@ class UploadPrecheck {
       }
     }
 
-    // 确保 7za 可用
-    final available = await ensureSplitterAvailable();
-    if (!available) {
-      AppLog.instance.log('precheck', '7-Zip 不可用，超限文件将跳过');
+    final binary = await VolumeSplitter.initialize(
+      executableOverride: splitterExecutableOverride,
+    );
+    if (binary == null) {
+      AppLog.instance.log('precheck', '7-Zip 不可用，拒绝静默丢弃超限文件');
       return UploadPrecheckResult(
         normalFiles: normal,
         oversizedCount: oversized.length,
+        errors: const ['未找到内置 7-Zip，无法分卷上传超过限制的文件'],
       );
     }
 
-    final cacheDir = await _volumeCacheDir();
-    final splitGroups =
-        <List<({String cachePath, String uploadName})>>[];
+    final volumeBytes = volumeSizeOverride ?? kSplitVolumeBytes;
+    final root = cacheRootOverride != null
+        ? Directory(cacheRootOverride)
+        : await _uploadsRoot();
+    if (!await root.exists()) await root.create(recursive: true);
+
+    final splitGroups = <List<({String cachePath, String uploadName})>>[];
     final allVolumePaths = <String>[];
+    final errors = <String>[];
 
     for (final file in oversized) {
+      final jobId =
+          '${DateTime.now().microsecondsSinceEpoch}_${_jobSequence++}';
+      final jobDir = Directory(p.join(root.path, 'upload_$jobId'));
       try {
-        // 分卷压缩
-        final volumePaths = await VolumeSplitter.split(
+        final rawVolumes = await VolumeSplitter.split(
           sourcePath: file.path,
-          outputDir: cacheDir.path,
-          volumeSizeBytes: 95 * 1024 * 1024,
+          outputDir: jobDir.path,
+          volumeSizeBytes: volumeBytes,
         );
-
-        if (volumePaths.isEmpty) {
-          AppLog.instance.log(
-            'precheck',
-            '分卷未产出文件: ${file.name}',
-          );
-          continue;
+        final rawNames = rawVolumes.map((vp) => p.basename(vp)).toList();
+        final naming = analyzeVolumeNames(rawNames);
+        if (naming.hasErrors || naming.analyses.length != 1) {
+          throw VolumeSplitException(naming.errors.join('；'));
+        }
+        final plan = naming.analyses.first;
+        if (plan is! UpAnalysis) {
+          throw const VolumeSplitException('分卷名称无法识别为上传格式');
         }
 
-        // 改名：xxx.7z.001 → xxx_part1ofN.7z
-        final volumeNames = volumePaths.map((vp) => p.basename(vp)).toList();
-        final naming = analyzeVolumeNames(volumeNames);
-
-        if (naming.hasErrors || naming.analyses.isEmpty) {
-          AppLog.instance.log(
-            'precheck',
-            '分卷改名失败: ${file.name} ${naming.errors.join("; ")}',
-          );
-          // 清理已产出的原始分卷
-          await VolumeSplitter.cleanupVolumes(volumePaths);
-          continue;
-        }
-
-        final plan = naming.analyses.first as UpAnalysis;
-        final groupVolumes = <({String cachePath, String uploadName})>[];
-
+        final group = <({String cachePath, String uploadName})>[];
         for (final rename in plan.plans) {
-          final cacheFile = File(p.join(cacheDir.path, rename.original));
-          final renamedFile = File(p.join(cacheDir.path, rename.target));
-
-          // 重命名
-          if (await cacheFile.exists() && !await renamedFile.exists()) {
-            await cacheFile.rename(renamedFile.path);
+          final cacheFile = File(p.join(jobDir.path, rename.original));
+          if (!await cacheFile.exists()) {
+            throw VolumeSplitException('缺少分卷：${rename.original}');
           }
-
-          groupVolumes.add((
-            cachePath: renamedFile.path,
-            uploadName: rename.target,
-          ));
-          allVolumePaths.add(renamedFile.path);
+          final target = File(p.join(jobDir.path, rename.target));
+          if (await target.exists()) await target.delete();
+          await cacheFile.rename(target.path);
+          group.add((cachePath: target.path, uploadName: rename.target));
         }
-
-        splitGroups.add(groupVolumes);
-        AppLog.instance.log(
-          'precheck',
-          '${file.name} → ${groupVolumes.length} 卷分卷',
-        );
-      } catch (e) {
-        AppLog.instance.log('precheck', '分卷失败: ${file.name} $e');
-        // 继续处理下一个文件，不阻塞
+        splitGroups.add(group);
+        allVolumePaths.addAll(group.map((g) => g.cachePath));
+        AppLog.instance.log('precheck', '${file.name} 已分为 ${group.length} 卷');
+      } catch (e, st) {
+        AppLog.instance.log('precheck', '分卷失败：${file.name} $e\n$st');
+        errors.add('${file.name}：$e');
+        try {
+          if (await jobDir.exists()) await jobDir.delete(recursive: true);
+        } catch (_) {}
       }
     }
 
@@ -191,10 +188,11 @@ class UploadPrecheck {
       splitGroups: splitGroups,
       volumeCachePaths: allVolumePaths,
       oversizedCount: oversized.length,
+      errors: errors,
     );
   }
 
-  /// 清理指定分卷缓存。
+  /// 清理指定分卷缓存文件。
   static Future<void> cleanupVolumes(List<String> paths) =>
       VolumeSplitter.cleanupVolumes(paths);
 }
