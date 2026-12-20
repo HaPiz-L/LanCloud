@@ -31,6 +31,8 @@ import '../core/platform_capabilities.dart';
 import '../core/rename_rule.dart';
 import '../core/search_options.dart';
 import '../core/search_settings_state.dart';
+import '../core/split_volume/upload_precheck.dart';
+import '../core/split_volume/volume_naming.dart';
 import '../core/transfer/transfer_manager.dart';
 import '../core/transfer/transfer_manager_provider.dart';
 import '../l10n/l10n.dart';
@@ -2149,11 +2151,14 @@ class _DrivePageState extends ConsumerState<DrivePage>
           dialogTitle: context.l10n.filePickerUploadFilesTitle,
         );
         if (files.isEmpty || !mounted) return null;
-        await _activeClient()?.fetchAccountInfo();
+        final client = _activeClient();
+        await client?.fetchAccountInfo();
         if (!mounted) return null;
+        final policy = client?.uploadPolicy ?? LanzouUploadPolicy.fallback;
         final transfers = _transfers;
-        var skipped = 0;
-        var added = 0;
+
+        // 构建候选列表
+        final candidates = <UploadCandidate>[];
         for (final file in files) {
           final path = file.path;
           if (path == null) continue;
@@ -2163,14 +2168,67 @@ class _DrivePageState extends ConsumerState<DrivePage>
           } catch (_) {
             continue;
           }
+          candidates.add(UploadCandidate(
+            name: file.name,
+            path: path,
+            size: size,
+          ));
+        }
+
+        // 上传前检测：分离正常文件与超限文件
+        final precheck = await UploadPrecheck.process(
+          files: candidates,
+          policy: policy,
+          onConfirmation: (oversizedCount) async {
+            if (!mounted) return false;
+            return await showDialog<bool>(
+              context: context,
+              builder: (ctx) => AlertDialog(
+                title: Text(
+                  // ignore: use_build_context_synchronously
+                  context.l10n.splitVolumeConfirmTitle(oversizedCount),
+                ),
+                content: Text(
+                  // ignore: use_build_context_synchronously
+                  context.l10n.splitVolumeConfirmBody,
+                ),
+                actions: [
+                  TextButton(
+                    onPressed: () => Navigator.of(ctx).pop(false),
+                    child: Text(
+                      // ignore: use_build_context_synchronously
+                      context.l10n.cancel,
+                    ),
+                  ),
+                  FilledButton(
+                    onPressed: () => Navigator.of(ctx).pop(true),
+                    child: Text(
+                      // ignore: use_build_context_synchronously
+                      context.l10n.confirm,
+                    ),
+                  ),
+                ],
+              ),
+            ) ??
+                false;
+          },
+        );
+
+        if (precheck.cancelled || !mounted) return null;
+
+        var skipped = 0;
+        var added = 0;
+        var splitAdded = 0;
+
+        // 处理正常文件
+        for (final file in precheck.normalFiles) {
           final result = transfers.addUpload(
             name: file.name,
             folderId: _folderId,
-            folderName: _folderId == '-1' || _path.isEmpty
-                ? ''
-                : _path.last.name,
-            path: path,
-            size: size,
+            folderName:
+                _folderId == '-1' || _path.isEmpty ? '' : _path.last.name,
+            path: file.path,
+            size: file.size,
           );
           if (result.accepted) {
             added += 1;
@@ -2178,17 +2236,37 @@ class _DrivePageState extends ConsumerState<DrivePage>
             skipped += 1;
           }
         }
-        return (added: added, skipped: skipped);
+
+        // 处理分卷文件
+        for (final group in precheck.splitGroups) {
+          for (final vol in group) {
+            final result = transfers.addUpload(
+              name: vol.uploadName,
+              folderId: _folderId,
+              folderName:
+                  _folderId == '-1' || _path.isEmpty ? '' : _path.last.name,
+              path: vol.cachePath,
+            );
+            if (result.accepted) {
+              splitAdded += 1;
+            } else {
+              skipped += 1;
+            }
+          }
+        }
+
+        return (added: added, skipped: skipped, splitAdded: splitAdded);
       },
     );
     if (counts == null || !mounted) return;
-    final (:added, :skipped) = counts;
+    final (:added, :skipped, :splitAdded) = counts;
+    final totalAdded = added + splitAdded;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(
           skipped > 0
-              ? context.l10n.uploadSkipped(added + skipped, skipped)
-              : context.l10n.uploadAdded(added),
+              ? context.l10n.uploadSkipped(totalAdded + skipped, skipped)
+              : context.l10n.uploadAdded(totalAdded),
         ),
       ),
     );

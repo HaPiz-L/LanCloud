@@ -15,6 +15,8 @@ import '../notifications.dart';
 import '../saf_storage.dart';
 import '../saved_file.dart';
 import '../shared_downloads_gateway.dart';
+import '../split_volume/download_restorer.dart';
+import '../split_volume/volume_naming.dart';
 import '../upload_policy.dart';
 import 'resumable_downloader.dart';
 import 'transfer_dependencies.dart';
@@ -1138,6 +1140,10 @@ class TransferManager extends ChangeNotifier {
           task.status != TransferStatus.canceled &&
           task.status != TransferStatus.paused) {
         task.status = TransferStatus.done;
+        // 下载侧：分卷文件的到齐还原
+        if (task.kind == TransferKind.download) {
+          await DownloadRestorer.onPartDownloaded(fileName: task.name);
+        }
       }
     } on DioException catch (e) {
       if (task.interruptedByAccountSwitch) {

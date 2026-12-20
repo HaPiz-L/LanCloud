@@ -10,6 +10,7 @@ import '../core/drag_drop.dart';
 import '../core/drive_state.dart';
 import '../core/favorites/favorite_monitor.dart';
 import '../core/lanzou_link.dart';
+import '../core/split_volume/upload_precheck.dart';
 import '../core/transfer/transfer_manager.dart';
 import '../core/transfer/transfer_manager_provider.dart';
 import '../l10n/l10n.dart';
@@ -321,30 +322,73 @@ Future<DropOutcome?> _handleDroppedFiles(
   if (!context.mounted) return null;
   await client.fetchAccountInfo();
   if (!context.mounted) return null;
+  final policy = client.uploadPolicy;
   final transfers = container.read(transferManagerProvider);
   var uploaded = 0;
   var skippedUploads = 0;
   var failed = 0;
+
+  // 构建候选列表
+  final candidates = <UploadCandidate>[];
   for (final file in files) {
-    if (!context.mounted) break;
-    // 原生在 drop 那一刻已经复制到缓存；为空说明当时没读到，再试一次
     var path = file.path;
     if (path.isEmpty) {
       path = await DragDropChannel.instance.copyToCache(file) ?? '';
     }
     if (path.isEmpty) {
-      // 读取失败（URI 权限过期 / 源应用异常）：计入汇总，不静默丢
       failed += 1;
       continue;
     }
     final name = files.length == 1 && rename != null && rename.isNotEmpty
         ? rename
         : (file.name.isEmpty ? 'file' : file.name);
+    final int size;
+    try {
+      size = await File(path).length();
+    } catch (_) {
+      failed += 1;
+      continue;
+    }
+    candidates.add(UploadCandidate(name: name, path: path, size: size));
+  }
+
+  // 上传前检测：分离正常文件与超限文件
+  final precheck = await UploadPrecheck.process(
+    files: candidates,
+    policy: policy,
+    onConfirmation: (oversizedCount) async {
+      if (!context.mounted) return false;
+      return await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: Text(context.l10n.splitVolumeConfirmTitle(oversizedCount)),
+          content: Text(context.l10n.splitVolumeConfirmBody),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: Text(context.l10n.cancel),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(ctx).pop(true),
+              child: Text(context.l10n.confirm),
+            ),
+          ],
+        ),
+      ) ??
+          false;
+    },
+  );
+
+  if (precheck.cancelled) return DropOutcome.userCanceled;
+
+  // 处理正常文件
+  for (final file in precheck.normalFiles) {
     final result = transfers.addUpload(
-      name: name,
+      name: file.name,
       folderId: folderId,
       folderName: folderName,
-      path: path,
+      path: file.path,
+      size: file.size,
     );
     if (result.accepted) {
       uploaded += 1;
@@ -352,6 +396,24 @@ Future<DropOutcome?> _handleDroppedFiles(
       skippedUploads += 1;
     }
   }
+
+  // 处理分卷文件
+  for (final group in precheck.splitGroups) {
+    for (final vol in group) {
+      final result = transfers.addUpload(
+        name: vol.uploadName,
+        folderId: folderId,
+        folderName: folderName,
+        path: vol.cachePath,
+      );
+      if (result.accepted) {
+        uploaded += 1;
+      } else {
+        skippedUploads += 1;
+      }
+    }
+  }
+
   return DropOutcome(
     uploaded: uploaded,
     skippedUploads: skippedUploads,
